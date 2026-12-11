@@ -271,16 +271,10 @@ if not st.session_state.authenticated:
                 else:
                     st.error("Password non corretta. Riprova.")
     with col2:
-        st.info(
-            "**Istruzioni rapide:**
-"
-            "- Seleziona il tuo account (`squadra_c1`, `squadra_c2`, `squadra_c3` o `Admin`).
-"
-            "- Ogni squadra accede esclusivamente alle aree di sosta della propria zona.
-"
-            "- I chilometri giornalieri vengono calcolati partendo dalla **Sede** associata al tuo profilo "
-            "(supporta sia coordinate GPS che indirizzo)."
-        )
+        st.info('''**Istruzioni rapide:**
+- Seleziona il tuo account (`squadra_c1`, `squadra_c2`, `squadra_c3` o `Admin`).
+- Ogni squadra accede esclusivamente alle aree di sosta della propria zona.
+- I chilometri giornalieri vengono calcolati partendo dalla **Sede** associata al tuo profilo (supporta sia coordinate GPS che indirizzo).''')
     st.stop()
 
 # ---------------------------------------------------------------------------
