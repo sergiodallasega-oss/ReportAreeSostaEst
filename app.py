@@ -74,17 +74,23 @@ COMUNI_COORDS_FALLBACK = {
 # ---------------------------------------------------------------------------
 # FUNZIONI DI UTILITÀ: AUTENTICAZIONE, DATI E GEOLOCALIZZAZIONE
 # ---------------------------------------------------------------------------
-def verify_password(plain_password: str, stored_hash: str) -> bool:
-    if not isinstance(stored_hash, str) or not stored_hash.strip():
+def verify_password(plain_password: str, stored_hash) -> bool:
+    if stored_hash is None or (isinstance(stored_hash, float) and pd.isna(stored_hash)):
         return False
-    stored_hash = stored_hash.strip()
-    if "$" in stored_hash:
-        salt, digest = stored_hash.split("$", 1)
-        check_1 = hashlib.sha256((salt + plain_password).encode("utf-8")).hexdigest()
-        check_2 = hashlib.sha256((plain_password + salt).encode("utf-8")).hexdigest()
+    stored_str = str(stored_hash).strip()
+    if not stored_str or stored_str.lower() == "nan":
+        return False
+    # Se Excel legge un PIN numerico come float (es. "1111.0"), rimuove ".0"
+    if stored_str.endswith(".0") and stored_str[:-2].isdigit():
+        stored_str = stored_str[:-2]
+    plain_clean = str(plain_password).strip()
+    if "$" in stored_str:
+        salt, digest = stored_str.split("$", 1)
+        check_1 = hashlib.sha256((salt + plain_clean).encode("utf-8")).hexdigest()
+        check_2 = hashlib.sha256((plain_clean + salt).encode("utf-8")).hexdigest()
         return digest in (check_1, check_2)
-    simple_sha = hashlib.sha256(plain_password.encode("utf-8")).hexdigest()
-    return plain_password == stored_hash or simple_sha == stored_hash
+    simple_sha = hashlib.sha256(plain_clean.encode("utf-8")).hexdigest()
+    return plain_clean == stored_str or simple_sha == stored_str
 
 
 def load_geocache() -> dict:
@@ -259,7 +265,7 @@ if not st.session_state.authenticated:
     with col1:
         with st.form("login_form"):
             username = st.selectbox("Seleziona Utente", options=df_utenti["Utente"].tolist())
-            password = st.text_input("Password", type="password", placeholder="Inserisci la tua password")
+            password = st.text_input("PIN di accesso", type="password", placeholder="Inserisci il PIN (es. 1111)")
             submit_login = st.form_submit_button("Accedi", use_container_width=True)
 
             if submit_login:
