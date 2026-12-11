@@ -331,24 +331,24 @@ df_aree["Label_Area"] = df_aree.apply(
     lambda r: f"[{r['ID']}] {r['Comune']} — {r['Nome']}", axis=1
 )
 
-if ruolo == "admin" or squadra == "EST":
+is_admin_user = (ruolo == "admin" or squadra == "EST")
+
+if is_admin_user:
     tab_report, tab_storico, tab_admin = st.tabs([
         "📝 Nuovo Report Giornaliero",
-        "📊 Storico Report & Km",
+        "📊 Storico Report Giornalieri",
         "⚙️ Gestione Sedi & Coordinate"
     ])
 else:
     tab_report, tab_storico = st.tabs([
         "📝 Nuovo Report Giornaliero",
-        "📊 Storico Report & Km"
+        "📊 Storico Report Giornalieri"
     ])
     tab_admin = None
 
 # ---------------------------------------------------------------------------
-# TAB 1: COMPILAZIONE REPORT GIORNALIERO E CALCOLO KM
+# FUNZIONE CALCOLO KM IN BACKGROUND
 # ---------------------------------------------------------------------------
-is_admin_user = (ruolo == "admin" or squadra == "EST")
-
 def compute_trip_km(
     sede_txt: str,
     lat_sede_val,
@@ -356,7 +356,7 @@ def compute_trip_km(
     aree_records: list,
     include_return: bool,
 ) -> tuple[float, list, list, str]:
-    """Calcola in background i km stradali della giornata a partire dalla sede e dalle aree selezionate."""
+    """Calcola i km stradali della giornata a partire dalla sede e dalle aree selezionate."""
     if sede_txt.strip() == sede_utente:
         lat_s, lon_s, src_s = resolve_location(sede_txt, lat_sede_val, lon_sede_val, sede_txt)
     else:
@@ -402,7 +402,32 @@ def compute_trip_km(
     return km_tot, geom, dettaglio, metodo
 
 
+def reset_inserimento_giornaliero(zona_key: str, df_zone_aree: pd.DataFrame) -> None:
+    """Azzera tutte le selezioni, le lavorazioni, le note e reimposta la data per una nuova giornata."""
+    for _, r in df_zone_aree.iterrows():
+        aid = r["ID"]
+        for prefix in ("sel", "lav", "nota"):
+            k = f"{prefix}_{zona_key}_{aid}"
+            if k in st.session_state:
+                del st.session_state[k]
+    # Rimuove anche eventuali widget residui legati al form di inserimento
+    for k in list(st.session_state.keys()):
+        if k.startswith(("sel_", "lav_", "nota_")):
+            del st.session_state[k]
+    if "data_intervento_input" in st.session_state:
+        del st.session_state["data_intervento_input"]
+
+
+# ---------------------------------------------------------------------------
+# TAB 1: COMPILAZIONE REPORT GIORNALIERO
+# ---------------------------------------------------------------------------
 with tab_report:
+    # Mostra messaggio di conferma persistente dopo il rerun di azzeramento
+    if st.session_state.get("report_saved_msg"):
+        st.success(st.session_state["report_saved_msg"])
+        st.balloons()
+        del st.session_state["report_saved_msg"]
+
     if is_admin_user:
         col_sx, col_dx = st.columns([1.25, 1])
     else:
@@ -413,7 +438,11 @@ with tab_report:
         st.subheader("1. Dati dell'uscita")
         c1, c2 = st.columns(2)
         with c1:
-            data_report = st.date_input("Data intervento", value=date.today())
+            data_report = st.date_input(
+                "Data intervento",
+                value=date.today(),
+                key="data_intervento_input",
+            )
         with c2:
             if is_admin_user:
                 sede_partenza = st.text_input(
@@ -470,10 +499,10 @@ with tab_report:
                         note_per_id[area_id] = nota
                         st.markdown("---")
 
-        # Per gli utenti non-admin il pulsante di salvataggio sta direttamente in fondo al form
+        # Pulsante invio per utenti non-admin
         if not is_admin_user and aree_selezionate_records:
             st.divider()
-            if st.button("💾 Invia Report Giornaliero", type="primary", use_container_width=True):
+            if st.button("💾 Salva Report Giornaliero", type="primary", use_container_width=True):
                 aree_senza_lav = [
                     f"[{r['ID']}] {r['Comune']} — {r['Nome']}"
                     for r in aree_selezionate_records
@@ -482,19 +511,19 @@ with tab_report:
                 if aree_senza_lav:
                     st.warning(f"Seleziona almeno una lavorazione per: {', '.join(aree_senza_lav)}")
                 else:
-                    # Calcolo distanza eseguito in background al momento dell'invio
                     km_bg, _, _, _ = compute_trip_km(
                         sede_partenza, lat_sede_cfg, lon_sede_cfg, aree_selezionate_records, rientro_sede
                     )
                     df_rep = sheets.get("report_giornalieri", pd.DataFrame())
                     nuovo_id_base = len(df_rep) + 1
+                    id_rep = f"REP-{data_report.strftime('%Y%m%d')}-{nuovo_id_base:03d}"
                     timestamp_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     nuove_righe = []
 
                     for idx, row_area in enumerate(aree_selezionate_records, start=1):
                         area_id = row_area["ID"]
                         nuove_righe.append({
-                            "ID_Report": f"REP-{data_report.strftime('%Y%m%d')}-{nuovo_id_base:03d}",
+                            "ID_Report": id_rep,
                             "Data": data_report.isoformat(),
                             "Utente": utente_nome,
                             "Squadra": squadra,
@@ -514,14 +543,12 @@ with tab_report:
                     sheets["report_giornalieri"] = df_rep_aggiornato
                     save_all_sheets(sheets)
 
-                    for r in aree_selezionate_records:
-                        aid = r["ID"]
-                        for prefix in ("sel", "lav", "nota"):
-                            k = f"{prefix}_{zona_selezionata}_{aid}"
-                            if k in st.session_state:
-                                del st.session_state[k]
-
-                    st.success("Report giornaliero inviato con successo!")
+                    n_aree = len(aree_selezionate_records)
+                    reset_inserimento_giornaliero(zona_selezionata, df_aree)
+                    st.session_state["report_saved_msg"] = (
+                        f"✅ Inserimento completato correttamente! Registrato il report del **{data_report.strftime('%d/%m/%Y')}** "
+                        f"({n_aree} aree). Tutti i campi sono stati azzerati per inserire una nuova giornata."
+                    )
                     st.rerun()
 
     if is_admin_user and col_dx is not None:
@@ -578,13 +605,14 @@ with tab_report:
                     else:
                         df_rep = sheets.get("report_giornalieri", pd.DataFrame())
                         nuovo_id_base = len(df_rep) + 1
+                        id_rep = f"REP-{data_report.strftime('%Y%m%d')}-{nuovo_id_base:03d}"
                         timestamp_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         nuove_righe = []
 
                         for idx, row_area in enumerate(aree_selezionate_records, start=1):
                             area_id = row_area["ID"]
                             nuove_righe.append({
-                                "ID_Report": f"REP-{data_report.strftime('%Y%m%d')}-{nuovo_id_base:03d}",
+                                "ID_Report": id_rep,
                                 "Data": data_report.isoformat(),
                                 "Utente": utente_nome,
                                 "Squadra": squadra,
@@ -604,21 +632,24 @@ with tab_report:
                         sheets["report_giornalieri"] = df_rep_aggiornato
                         save_all_sheets(sheets)
 
-                        for r in aree_selezionate_records:
-                            aid = r["ID"]
-                            for prefix in ("sel", "lav", "nota"):
-                                k = f"{prefix}_{zona_selezionata}_{aid}"
-                                if k in st.session_state:
-                                    del st.session_state[k]
-
-                        st.success(f"Report salvato con successo! Totale percorso registrato: {km_totali:.2f} km.")
+                        n_aree = len(aree_selezionate_records)
+                        reset_inserimento_giornaliero(zona_selezionata, df_aree)
+                        st.session_state["report_saved_msg"] = (
+                            f"✅ Inserimento completato correttamente! Report del **{data_report.strftime('%d/%m/%Y')}** "
+                            f"({n_aree} aree — {km_totali:.2f} km) salvato. Tutti i campi sono stati azzerati per una nuova giornata."
+                        )
                         st.rerun()
 
 # ---------------------------------------------------------------------------
-# TAB 2: STORICO REPORT E RIEPILOGO CHILOMETRICO
+# TAB 2: STORICO REPORT GIORNALIERI (SENZA KM, LEGGIBILE E MODIFICABILE)
 # ---------------------------------------------------------------------------
 with tab_storico:
-    st.subheader("Storico Interventi e Riepilogo Km" if is_admin_user else "Storico Interventi")
+    st.subheader("Storico Report Giornalieri")
+
+    if st.session_state.get("storico_msg"):
+        st.success(st.session_state["storico_msg"])
+        del st.session_state["storico_msg"]
+
     df_rep = sheets.get("report_giornalieri", pd.DataFrame())
 
     if df_rep.empty:
@@ -632,34 +663,269 @@ with tab_storico:
         if df_rep_view.empty:
             st.info("Non hai ancora inserito report giornalieri.")
         else:
-            df_uscite_uniche = df_rep_view.drop_duplicates(subset=["ID_Report"])
-            tot_km = df_uscite_uniche["Km_Giornalieri_Totali"].sum()
-            tot_uscite = len(df_uscite_uniche)
-            tot_aree = len(df_rep_view)
+            # KPI essenziali senza Km
+            n_giornate = df_rep_view["Data"].nunique()
+            n_interventi = len(df_rep_view)
+            n_comuni = df_rep_view["Comune"].nunique()
 
-            if is_admin_user:
-                k1, k2, k3 = st.columns(3)
-                k1.metric("Uscite Registrate", tot_uscite)
-                k2.metric("Aree Manutenute", tot_aree)
-                k3.metric("Km Totali Percorsi", f"{tot_km:.2f} km")
-                df_table = df_rep_view
-            else:
-                k1, k2 = st.columns(2)
-                k1.metric("Uscite Registrate", tot_uscite)
-                k2.metric("Aree Manutenute", tot_aree)
-                df_table = df_rep_view.drop(columns=["Km_Giornalieri_Totali"], errors="ignore")
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Giornate Rendicontate", n_giornate)
+            k2.metric("Totale Aree Lavorate", n_interventi)
+            k3.metric("Comuni Coinvolti", n_comuni)
 
-            st.dataframe(
-                df_table.sort_values(by=["Data", "ID_Report", "Ordine_Visita"], ascending=[False, False, True]),
-                use_container_width=True,
-                hide_index=True,
+            st.divider()
+
+            # Filtri rapidi per consultazione immediata
+            f1, f2 = st.columns([1, 1])
+            with f1:
+                date_disponibili = sorted(df_rep_view["Data"].astype(str).unique().tolist(), reverse=True)
+                filtro_data = st.selectbox(
+                    "Filtra per giornata",
+                    options=["Tutte le giornate"] + date_disponibili,
+                    index=0,
+                )
+            with f2:
+                comuni_storico = sorted(df_rep_view["Comune"].dropna().astype(str).unique().tolist())
+                filtro_comune = st.selectbox(
+                    "Filtra per Comune",
+                    options=["Tutti i Comuni"] + comuni_storico,
+                    index=0,
+                )
+
+            df_filtrato = df_rep_view.copy()
+            if filtro_data != "Tutte le giornate":
+                df_filtrato = df_filtrato[df_filtrato["Data"].astype(str) == filtro_data]
+            if filtro_comune != "Tutti i Comuni":
+                df_filtrato = df_filtrato[df_filtrato["Comune"].astype(str) == filtro_comune]
+
+            # Vista riepilogativa raggruppata per giornata (facilmente interpretabile)
+            st.markdown("### 📅 Riepilogo per Giornata")
+            for giorno in sorted(df_filtrato["Data"].astype(str).unique().tolist(), reverse=True):
+                df_g = df_filtrato[df_filtrato["Data"].astype(str) == giorno].sort_values(
+                    by=["Ordine_Visita", "Comune", "Nome_Area"]
+                )
+                squadre_g = ", ".join(sorted(df_g["Squadra"].astype(str).unique().tolist()))
+                with st.expander(
+                    f"🗓️ {giorno} — {len(df_g)} aree lavorate (Squadra: {squadre_g})",
+                    expanded=(filtro_data != "Tutte le giornate"),
+                ):
+                    tabella_leggibile = df_g[["Comune", "Nome_Area", "Lavorazioni", "Note", "Utente"]].rename(
+                        columns={
+                            "Comune": "Comune",
+                            "Nome_Area": "Area di Sosta",
+                            "Lavorazioni": "Lavorazioni Svolte",
+                            "Note": "Note",
+                            "Utente": "Operatore",
+                        }
+                    )
+                    st.dataframe(tabella_leggibile, use_container_width=True, hide_index=True)
+
+            st.divider()
+
+            # Sezione di modifica / integrazione / cancellazione per singola giornata
+            st.markdown("### ✏️ Modifica Report di una Giornata (aggiungi aree, modifica lavorazioni o elimina errori)")
+            st.caption(
+                "Seleziona la data da correggere: puoi modificare lavorazioni e note, eliminare righe errate "
+                "oppure aggiungere nuove aree lavorate nella stessa giornata."
             )
 
-            csv_bytes = df_table.to_csv(index=False).encode("utf-8-sig")
+            giorno_edit = st.selectbox(
+                "Seleziona la giornata da modificare",
+                options=date_disponibili,
+                key="select_giorno_modifica",
+            )
+
+            # Indici nel dataframe completo sheets["report_giornalieri"] relativi alla giornata (e all'utente se non admin)
+            if is_admin_user:
+                mask_edit = df_rep["Data"].astype(str) == giorno_edit
+            else:
+                mask_edit = (df_rep["Data"].astype(str) == giorno_edit) & (df_rep["Utente"] == utente_nome)
+
+            df_giorno_edit = df_rep[mask_edit].copy()
+
+            if not df_giorno_edit.empty:
+                st.markdown("**1. Modifica lavorazioni/note o seleziona righe da eliminare:**")
+                righe_da_eliminare = []
+                modifiche_righe = {}
+
+                for orig_idx, row_r in df_giorno_edit.iterrows():
+                    with st.container(border=True):
+                        c_info, c_lav, c_note, c_del = st.columns([1.3, 1.5, 1.2, 0.6])
+                        with c_info:
+                            st.markdown(f"**[{row_r['ID_Area']}] {row_r['Comune']}**")
+                            st.caption(f"{row_r['Nome_Area']} (Op: {row_r['Utente']})")
+                        with c_lav:
+                            lav_attuali = [
+                                x.strip() for x in str(row_r["Lavorazioni"]).split(",")
+                                if x.strip() in LAVORAZIONI_DISPONIBILI
+                            ]
+                            nuove_lav = st.multiselect(
+                                "Lavorazioni",
+                                options=LAVORAZIONI_DISPONIBILI,
+                                default=lav_attuali,
+                                key=f"edit_lav_{orig_idx}",
+                            )
+                        with c_note:
+                            nota_attuale = "" if pd.isna(row_r["Note"]) else str(row_r["Note"])
+                            nuova_nota = st.text_input(
+                                "Note",
+                                value=nota_attuale,
+                                key=f"edit_nota_{orig_idx}",
+                            )
+                        with c_del:
+                            st.write("")
+                            st.write("")
+                            elimina = st.checkbox("Elimina", key=f"del_row_{orig_idx}")
+
+                        if elimina:
+                            righe_da_eliminare.append(orig_idx)
+                        else:
+                            modifiche_righe[orig_idx] = (nuove_lav, nuova_nota)
+
+                if st.button("💾 Salva Modifiche / Eliminazioni sulla Giornata", type="primary"):
+                    # Verifica che nessuna riga non eliminata resti senza lavorazioni
+                    righe_vuote = [idx for idx, (lavs, _) in modifiche_righe.items() if not lavs]
+                    if righe_vuote:
+                        st.warning("Ogni area mantenuta deve avere almeno una lavorazione selezionata (oppure spunta 'Elimina').")
+                    else:
+                        df_new = df_rep.copy()
+                        for idx, (lavs, nota_txt) in modifiche_righe.items():
+                            df_new.at[idx, "Lavorazioni"] = ", ".join(lavs)
+                            df_new.at[idx, "Note"] = nota_txt
+
+                        if righe_da_eliminare:
+                            df_new = df_new.drop(index=righe_da_eliminare).reset_index(drop=True)
+
+                        # Ricalcolo km in background per la giornata modificata se restano righe per quell'utente/data
+                        for u_mod in df_giorno_edit["Utente"].unique():
+                            m_recalc = (df_new["Data"].astype(str) == giorno_edit) & (df_new["Utente"] == u_mod)
+                            df_sub = df_new[m_recalc]
+                            if not df_sub.empty:
+                                u_row_info = df_utenti[df_utenti["Utente"] == u_mod]
+                                sq_u = str(u_row_info.iloc[0]["Squadra"]).strip().upper() if not u_row_info.empty else squadra
+                                sede_u = str(df_sub.iloc[0]["Sede_Partenza"])
+                                lat_u = u_row_info.iloc[0].get("Latitudine_Sede") if not u_row_info.empty else None
+                                lon_u = u_row_info.iloc[0].get("Longitudine_Sede") if not u_row_info.empty else None
+                                sheet_z = get_zone_sheet_name(sq_u) or zona_selezionata
+                                df_z = sheets.get(sheet_z, df_aree)
+
+                                recs = []
+                                for _, sr in df_sub.iterrows():
+                                    match_a = df_z[df_z["ID"] == sr["ID_Area"]]
+                                    if not match_a.empty:
+                                        recs.append(match_a.iloc[0])
+                                    else:
+                                        recs.append({
+                                            "Comune": sr["Comune"],
+                                            "Nome": sr["Nome_Area"],
+                                            "Latitudine": None,
+                                            "Longitudine": None,
+                                        })
+                                inc_ret = str(df_sub.iloc[0].get("Rientro_In_Sede", "Sì")) == "Sì"
+                                km_agg, _, _, _ = compute_trip_km(sede_u, lat_u, lon_u, recs, inc_ret)
+                                df_new.loc[m_recalc, "Km_Giornalieri_Totali"] = km_agg
+
+                        sheets["report_giornalieri"] = df_new
+                        save_all_sheets(sheets)
+                        st.session_state["storico_msg"] = f"✅ Modifiche salvate correttamente per la giornata {giorno_edit}!"
+                        st.rerun()
+
+                # Aggiunta di nuove aree a una giornata già esistente
+                with st.expander(f"➕ Aggiungi nuove aree alla giornata {giorno_edit}"):
+                    # Determina l'anagrafica aree della squadra associata al report selezionato
+                    if is_admin_user:
+                        sq_target = str(df_giorno_edit.iloc[0]["Squadra"]).strip().upper()
+                        sheet_target = get_zone_sheet_name(sq_target) or zona_selezionata
+                        utente_target = str(df_giorno_edit.iloc[0]["Utente"])
+                    else:
+                        sq_target = squadra
+                        sheet_target = zona_selezionata
+                        utente_target = utente_nome
+
+                    df_aree_target = sheets[sheet_target].copy()
+                    df_aree_target["Label_Add"] = df_aree_target.apply(
+                        lambda r: f"[{r['ID']}] {r['Comune']} — {r['Nome']}", axis=1
+                    )
+                    nuova_area_label = st.selectbox(
+                        "Seleziona area da aggiungere",
+                        options=df_aree_target["Label_Add"].tolist(),
+                        key="add_area_storico_sel",
+                    )
+                    nuove_lav_add = st.multiselect(
+                        "Lavorazioni eseguite nella nuova area",
+                        options=LAVORAZIONI_DISPONIBILI,
+                        key="add_lav_storico_sel",
+                    )
+                    nuova_nota_add = st.text_input(
+                        "Note (opzionale)",
+                        key="add_nota_storico_sel",
+                    )
+                    if st.button("➕ Aggiungi Area alla Giornata"):
+                        if not nuove_lav_add:
+                            st.warning("Seleziona almeno una lavorazione prima di aggiungere l'area.")
+                        else:
+                            row_add = df_aree_target[df_aree_target["Label_Add"] == nuova_area_label].iloc[0]
+                            id_rep_esistente = str(df_giorno_edit.iloc[0]["ID_Report"])
+                            sede_esistente = str(df_giorno_edit.iloc[0]["Sede_Partenza"])
+                            rientro_esistente = str(df_giorno_edit.iloc[0].get("Rientro_In_Sede", "Sì"))
+                            ordine_next = int(df_giorno_edit["Ordine_Visita"].max()) + 1 if "Ordine_Visita" in df_giorno_edit.columns else len(df_giorno_edit) + 1
+
+                            nuova_riga_dict = {
+                                "ID_Report": id_rep_esistente,
+                                "Data": giorno_edit,
+                                "Utente": utente_target,
+                                "Squadra": sq_target,
+                                "Sede_Partenza": sede_esistente,
+                                "ID_Area": row_add["ID"],
+                                "Comune": row_add["Comune"],
+                                "Nome_Area": row_add["Nome"],
+                                "Lavorazioni": ", ".join(nuove_lav_add),
+                                "Note": nuova_nota_add,
+                                "Ordine_Visita": ordine_next,
+                                "Km_Giornalieri_Totali": 0.0,
+                                "Rientro_In_Sede": rientro_esistente,
+                                "Timestamp_Invio": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                            df_new = pd.concat([df_rep, pd.DataFrame([nuova_riga_dict])], ignore_index=True)
+
+                            # Ricalcolo km in background per includere la nuova area
+                            m_recalc = (df_new["Data"].astype(str) == giorno_edit) & (df_new["Utente"] == utente_target)
+                            df_sub = df_new[m_recalc]
+                            u_row_info = df_utenti[df_utenti["Utente"] == utente_target]
+                            lat_u = u_row_info.iloc[0].get("Latitudine_Sede") if not u_row_info.empty else None
+                            lon_u = u_row_info.iloc[0].get("Longitudine_Sede") if not u_row_info.empty else None
+                            recs = []
+                            for _, sr in df_sub.iterrows():
+                                match_a = df_aree_target[df_aree_target["ID"] == sr["ID_Area"]]
+                                if not match_a.empty:
+                                    recs.append(match_a.iloc[0])
+                                else:
+                                    recs.append({
+                                        "Comune": sr["Comune"],
+                                        "Nome": sr["Nome_Area"],
+                                        "Latitudine": None,
+                                        "Longitudine": None,
+                                    })
+                            km_agg, _, _, _ = compute_trip_km(
+                                sede_esistente, lat_u, lon_u, recs, rientro_esistente == "Sì"
+                            )
+                            df_new.loc[m_recalc, "Km_Giornalieri_Totali"] = km_agg
+
+                            sheets["report_giornalieri"] = df_new
+                            save_all_sheets(sheets)
+                            st.session_state["storico_msg"] = (
+                                f"✅ Area [{row_add['ID']}] {row_add['Comune']} — {row_add['Nome']} aggiunta alla giornata {giorno_edit}!"
+                            )
+                            st.rerun()
+
+            st.divider()
+            # Esportazione CSV pulita senza colonna Km
+            df_export_csv = df_filtrato.drop(columns=["Km_Giornalieri_Totali", "Sede_Partenza", "Rientro_In_Sede"], errors="ignore")
+            csv_bytes = df_export_csv.to_csv(index=False).encode("utf-8-sig")
             st.download_button(
-                label="📄 Scarica Storico Filtrato (CSV)",
+                label="📄 Scarica Report Giornaliero (CSV)",
                 data=csv_bytes,
-                file_name=f"storico_report_{utente_nome}_{date.today().isoformat()}.csv",
+                file_name=f"report_giornaliero_{utente_nome}_{date.today().isoformat()}.csv",
                 mime="text/csv",
             )
 
