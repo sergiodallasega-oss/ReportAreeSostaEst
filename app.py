@@ -347,8 +347,67 @@ else:
 # ---------------------------------------------------------------------------
 # TAB 1: COMPILAZIONE REPORT GIORNALIERO E CALCOLO KM
 # ---------------------------------------------------------------------------
+is_admin_user = (ruolo == "admin" or squadra == "EST")
+
+def compute_trip_km(
+    sede_txt: str,
+    lat_sede_val,
+    lon_sede_val,
+    aree_records: list,
+    include_return: bool,
+) -> tuple[float, list, list, str]:
+    """Calcola in background i km stradali della giornata a partire dalla sede e dalle aree selezionate."""
+    if sede_txt.strip() == sede_utente:
+        lat_s, lon_s, src_s = resolve_location(sede_txt, lat_sede_val, lon_sede_val, sede_txt)
+    else:
+        lat_s, lon_s, src_s = resolve_location(sede_txt, None, None, sede_txt)
+
+    pts = [(lat_s, lon_s)]
+    dettaglio = [{
+        "Tappa": "Partenza (Sede)",
+        "Luogo": sede_txt,
+        "Lat": lat_s,
+        "Lon": lon_s,
+        "Fonte_Coord": src_s,
+    }]
+
+    for idx, r_area in enumerate(aree_records, start=1):
+        q_geo = f"{r_area['Nome']}, {r_area['Comune']}"
+        lat_a, lon_a, src_a = resolve_location(
+            q_geo,
+            r_area.get("Latitudine"),
+            r_area.get("Longitudine"),
+            str(r_area["Comune"]),
+        )
+        pts.append((lat_a, lon_a))
+        dettaglio.append({
+            "Tappa": f"Tappa {idx}",
+            "Luogo": f"{r_area['Comune']} - {r_area['Nome']}",
+            "Lat": lat_a,
+            "Lon": lon_a,
+            "Fonte_Coord": src_a,
+        })
+
+    if include_return:
+        pts.append((lat_s, lon_s))
+        dettaglio.append({
+            "Tappa": "Rientro (Sede)",
+            "Luogo": sede_txt,
+            "Lat": lat_s,
+            "Lon": lon_s,
+            "Fonte_Coord": src_s,
+        })
+
+    km_tot, geom, metodo = calculate_route_km(pts)
+    return km_tot, geom, dettaglio, metodo
+
+
 with tab_report:
-    col_sx, col_dx = st.columns([1.25, 1])
+    if is_admin_user:
+        col_sx, col_dx = st.columns([1.25, 1])
+    else:
+        col_sx = st.container()
+        col_dx = None
 
     with col_sx:
         st.subheader("1. Dati dell'uscita")
@@ -356,18 +415,23 @@ with tab_report:
         with c1:
             data_report = st.date_input("Data intervento", value=date.today())
         with c2:
-            sede_partenza = st.text_input(
-                "Sede di partenza (indirizzo o lat, lon)",
-                value=sede_utente,
-                help="Puoi inserire un indirizzo (es. Via Roma 1, Cavalese) oppure coordinate dirette (es. 46.2903, 11.4606)."
-            )
+            if is_admin_user:
+                sede_partenza = st.text_input(
+                    "Sede di partenza (indirizzo o lat, lon)",
+                    value=sede_utente,
+                    help="Puoi inserire un indirizzo (es. Via Roma 1, Cavalese) oppure coordinate dirette (es. 46.2903, 11.4606)."
+                )
+            else:
+                sede_partenza = sede_utente
 
-        rientro_sede = st.checkbox("Includi rientro in sede nel calcolo dei Km giornalieri", value=True)
+        if is_admin_user:
+            rientro_sede = st.checkbox("Includi rientro in sede nel calcolo dei Km giornalieri", value=True)
+        else:
+            rientro_sede = True
 
         st.subheader("2. Selezione Aree e Lavorazioni (raggruppate per Comune)")
         st.caption("Apri il Comune interessato, seleziona le aree visitate e indica le lavorazioni svolte.")
 
-        # Raggruppiamo le aree per Comune mantenendo ordine alfabetico dei Comuni
         comuni_ordinati = sorted(df_aree["Comune"].dropna().astype(str).unique().tolist())
 
         aree_selezionate_records = []
@@ -376,7 +440,6 @@ with tab_report:
 
         for comune in comuni_ordinati:
             df_comune = df_aree[df_aree["Comune"].astype(str) == comune]
-            # Contiamo quante aree di questo comune risultano selezionate nello session_state
             count_sel = sum(
                 1 for _, r in df_comune.iterrows()
                 if st.session_state.get(f"sel_{zona_selezionata}_{r['ID']}", False)
@@ -407,92 +470,10 @@ with tab_report:
                         note_per_id[area_id] = nota
                         st.markdown("---")
 
-    with col_dx:
-        st.subheader("🗺️ Calcolo Percorso e Chilometri")
-        if not aree_selezionate_records:
-            st.info("Seleziona almeno un'area di sosta nei Comuni a sinistra per calcolare l'itinerario e i chilometri percorsi dalla sede.")
-        else:
-            if sede_partenza.strip() == sede_utente:
-                lat_sede, lon_sede, src_sede = resolve_location(
-                    sede_partenza, lat_sede_cfg, lon_sede_cfg, sede_partenza
-                )
-            else:
-                lat_sede, lon_sede, src_sede = resolve_location(
-                    sede_partenza, None, None, sede_partenza
-                )
-
-            waypoints = [(lat_sede, lon_sede)]
-            tappe_dettaglio = [{
-                "Tappa": "Partenza (Sede)",
-                "Luogo": sede_partenza,
-                "Lat": lat_sede,
-                "Lon": lon_sede,
-                "Fonte_Coord": src_sede,
-            }]
-
-            for idx, row_area in enumerate(aree_selezionate_records, start=1):
-                query_geo = f"{row_area['Nome']}, {row_area['Comune']}"
-                lat_a, lon_a, src_a = resolve_location(
-                    query_geo,
-                    row_area.get("Latitudine"),
-                    row_area.get("Longitudine"),
-                    str(row_area["Comune"])
-                )
-
-                waypoints.append((lat_a, lon_a))
-                tappe_dettaglio.append({
-                    "Tappa": f"Tappa {idx}",
-                    "Luogo": f"{row_area['Comune']} - {row_area['Nome']}",
-                    "Lat": lat_a,
-                    "Lon": lon_a,
-                    "Fonte_Coord": src_a,
-                })
-
-            if rientro_sede:
-                waypoints.append((lat_sede, lon_sede))
-                tappe_dettaglio.append({
-                    "Tappa": "Rientro (Sede)",
-                    "Luogo": sede_partenza,
-                    "Lat": lat_sede,
-                    "Lon": lon_sede,
-                    "Fonte_Coord": src_sede,
-                })
-
-            km_totali, route_geom, metodo_calcolo = calculate_route_km(waypoints)
-
-            m1, m2 = st.columns(2)
-            m1.metric("Chilometri Totali Stimati", f"{km_totali:.2f} km")
-            m2.metric("Aree Visitate", f"{len(aree_selezionate_records)}")
-            st.caption(f"Metodo di calcolo: **{metodo_calcolo}**")
-
-            fmap = folium.Map(location=[lat_sede, lon_sede], zoom_start=11)
-            folium.Marker(
-                [lat_sede, lon_sede],
-                popup=f"Sede: {sede_partenza}",
-                tooltip="Sede di partenza",
-                icon=folium.Icon(color="red", icon="home", prefix="fa"),
-            ).add_to(fmap)
-
-            for t in tappe_dettaglio[1:]:
-                if "Rientro" in t["Tappa"]:
-                    continue
-                folium.Marker(
-                    [t["Lat"], t["Lon"]],
-                    popup=f"{t['Tappa']}: {t['Luogo']}",
-                    tooltip=f"{t['Tappa']}: {t['Luogo']}",
-                    icon=folium.Icon(color="green", icon="tree", prefix="fa"),
-                ).add_to(fmap)
-
-            if len(route_geom) >= 2:
-                folium.PolyLine(route_geom, color="#1f77b4", weight=4, opacity=0.85).add_to(fmap)
-
-            st_folium(fmap, height=340, use_container_width=True)
-
-            with st.expander("Dettaglio coordinate utilizzate per le tappe"):
-                st.dataframe(pd.DataFrame(tappe_dettaglio), use_container_width=True, hide_index=True)
-
+        # Per gli utenti non-admin il pulsante di salvataggio sta direttamente in fondo al form
+        if not is_admin_user and aree_selezionate_records:
             st.divider()
-            if st.button("💾 Salva Report Giornaliero", type="primary", use_container_width=True):
+            if st.button("💾 Invia Report Giornaliero", type="primary", use_container_width=True):
                 aree_senza_lav = [
                     f"[{r['ID']}] {r['Comune']} — {r['Nome']}"
                     for r in aree_selezionate_records
@@ -501,6 +482,10 @@ with tab_report:
                 if aree_senza_lav:
                     st.warning(f"Seleziona almeno una lavorazione per: {', '.join(aree_senza_lav)}")
                 else:
+                    # Calcolo distanza eseguito in background al momento dell'invio
+                    km_bg, _, _, _ = compute_trip_km(
+                        sede_partenza, lat_sede_cfg, lon_sede_cfg, aree_selezionate_records, rientro_sede
+                    )
                     df_rep = sheets.get("report_giornalieri", pd.DataFrame())
                     nuovo_id_base = len(df_rep) + 1
                     timestamp_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -520,7 +505,7 @@ with tab_report:
                             "Lavorazioni": ", ".join(lavorazioni_per_id[area_id]),
                             "Note": note_per_id[area_id],
                             "Ordine_Visita": idx,
-                            "Km_Giornalieri_Totali": km_totali,
+                            "Km_Giornalieri_Totali": km_bg,
                             "Rientro_In_Sede": "Sì" if rientro_sede else "No",
                             "Timestamp_Invio": timestamp_now,
                         })
@@ -529,7 +514,6 @@ with tab_report:
                     sheets["report_giornalieri"] = df_rep_aggiornato
                     save_all_sheets(sheets)
 
-                    # Reset delle selezioni dopo il salvataggio
                     for r in aree_selezionate_records:
                         aid = r["ID"]
                         for prefix in ("sel", "lav", "nota"):
@@ -537,20 +521,110 @@ with tab_report:
                             if k in st.session_state:
                                 del st.session_state[k]
 
-                    st.success(f"Report salvato con successo! Totale percorso registrato: {km_totali:.2f} km.")
+                    st.success("Report giornaliero inviato con successo!")
                     st.rerun()
+
+    if is_admin_user and col_dx is not None:
+        with col_dx:
+            st.subheader("🗺️ Calcolo Percorso e Chilometri (Solo Admin)")
+            if not aree_selezionate_records:
+                st.info("Seleziona almeno un'area di sosta nei Comuni a sinistra per visualizzare percorso e chilometri.")
+            else:
+                km_totali, route_geom, tappe_dettaglio, metodo_calcolo = compute_trip_km(
+                    sede_partenza, lat_sede_cfg, lon_sede_cfg, aree_selezionate_records, rientro_sede
+                )
+                lat_sede, lon_sede = tappe_dettaglio[0]["Lat"], tappe_dettaglio[0]["Lon"]
+
+                m1, m2 = st.columns(2)
+                m1.metric("Chilometri Totali Stimati", f"{km_totali:.2f} km")
+                m2.metric("Aree Visitate", f"{len(aree_selezionate_records)}")
+                st.caption(f"Metodo di calcolo: **{metodo_calcolo}**")
+
+                fmap = folium.Map(location=[lat_sede, lon_sede], zoom_start=11)
+                folium.Marker(
+                    [lat_sede, lon_sede],
+                    popup=f"Sede: {sede_partenza}",
+                    tooltip="Sede di partenza",
+                    icon=folium.Icon(color="red", icon="home", prefix="fa"),
+                ).add_to(fmap)
+
+                for t in tappe_dettaglio[1:]:
+                    if "Rientro" in t["Tappa"]:
+                        continue
+                    folium.Marker(
+                        [t["Lat"], t["Lon"]],
+                        popup=f"{t['Tappa']}: {t['Luogo']}",
+                        tooltip=f"{t['Tappa']}: {t['Luogo']}",
+                        icon=folium.Icon(color="green", icon="tree", prefix="fa"),
+                    ).add_to(fmap)
+
+                if len(route_geom) >= 2:
+                    folium.PolyLine(route_geom, color="#1f77b4", weight=4, opacity=0.85).add_to(fmap)
+
+                st_folium(fmap, height=340, use_container_width=True)
+
+                with st.expander("Dettaglio coordinate utilizzate per le tappe"):
+                    st.dataframe(pd.DataFrame(tappe_dettaglio), use_container_width=True, hide_index=True)
+
+                st.divider()
+                if st.button("💾 Salva Report Giornaliero", type="primary", use_container_width=True):
+                    aree_senza_lav = [
+                        f"[{r['ID']}] {r['Comune']} — {r['Nome']}"
+                        for r in aree_selezionate_records
+                        if not lavorazioni_per_id.get(r["ID"])
+                    ]
+                    if aree_senza_lav:
+                        st.warning(f"Seleziona almeno una lavorazione per: {', '.join(aree_senza_lav)}")
+                    else:
+                        df_rep = sheets.get("report_giornalieri", pd.DataFrame())
+                        nuovo_id_base = len(df_rep) + 1
+                        timestamp_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        nuove_righe = []
+
+                        for idx, row_area in enumerate(aree_selezionate_records, start=1):
+                            area_id = row_area["ID"]
+                            nuove_righe.append({
+                                "ID_Report": f"REP-{data_report.strftime('%Y%m%d')}-{nuovo_id_base:03d}",
+                                "Data": data_report.isoformat(),
+                                "Utente": utente_nome,
+                                "Squadra": squadra,
+                                "Sede_Partenza": sede_partenza,
+                                "ID_Area": area_id,
+                                "Comune": row_area["Comune"],
+                                "Nome_Area": row_area["Nome"],
+                                "Lavorazioni": ", ".join(lavorazioni_per_id[area_id]),
+                                "Note": note_per_id[area_id],
+                                "Ordine_Visita": idx,
+                                "Km_Giornalieri_Totali": km_totali,
+                                "Rientro_In_Sede": "Sì" if rientro_sede else "No",
+                                "Timestamp_Invio": timestamp_now,
+                            })
+
+                        df_rep_aggiornato = pd.concat([df_rep, pd.DataFrame(nuove_righe)], ignore_index=True)
+                        sheets["report_giornalieri"] = df_rep_aggiornato
+                        save_all_sheets(sheets)
+
+                        for r in aree_selezionate_records:
+                            aid = r["ID"]
+                            for prefix in ("sel", "lav", "nota"):
+                                k = f"{prefix}_{zona_selezionata}_{aid}"
+                                if k in st.session_state:
+                                    del st.session_state[k]
+
+                        st.success(f"Report salvato con successo! Totale percorso registrato: {km_totali:.2f} km.")
+                        st.rerun()
 
 # ---------------------------------------------------------------------------
 # TAB 2: STORICO REPORT E RIEPILOGO CHILOMETRICO
 # ---------------------------------------------------------------------------
 with tab_storico:
-    st.subheader("Storico Interventi e Riepilogo Km")
+    st.subheader("Storico Interventi e Riepilogo Km" if is_admin_user else "Storico Interventi")
     df_rep = sheets.get("report_giornalieri", pd.DataFrame())
 
     if df_rep.empty:
         st.info("Nessun report giornaliero ancora registrato.")
     else:
-        if ruolo != "admin" and squadra != "EST":
+        if not is_admin_user:
             df_rep_view = df_rep[df_rep["Utente"] == utente_nome].copy()
         else:
             df_rep_view = df_rep.copy()
@@ -563,18 +637,25 @@ with tab_storico:
             tot_uscite = len(df_uscite_uniche)
             tot_aree = len(df_rep_view)
 
-            k1, k2, k3 = st.columns(3)
-            k1.metric("Uscite Registrate", tot_uscite)
-            k2.metric("Aree Manutenute", tot_aree)
-            k3.metric("Km Totali Percorsi", f"{tot_km:.2f} km")
+            if is_admin_user:
+                k1, k2, k3 = st.columns(3)
+                k1.metric("Uscite Registrate", tot_uscite)
+                k2.metric("Aree Manutenute", tot_aree)
+                k3.metric("Km Totali Percorsi", f"{tot_km:.2f} km")
+                df_table = df_rep_view
+            else:
+                k1, k2 = st.columns(2)
+                k1.metric("Uscite Registrate", tot_uscite)
+                k2.metric("Aree Manutenute", tot_aree)
+                df_table = df_rep_view.drop(columns=["Km_Giornalieri_Totali"], errors="ignore")
 
             st.dataframe(
-                df_rep_view.sort_values(by=["Data", "ID_Report", "Ordine_Visita"], ascending=[False, False, True]),
+                df_table.sort_values(by=["Data", "ID_Report", "Ordine_Visita"], ascending=[False, False, True]),
                 use_container_width=True,
                 hide_index=True,
             )
 
-            csv_bytes = df_rep_view.to_csv(index=False).encode("utf-8-sig")
+            csv_bytes = df_table.to_csv(index=False).encode("utf-8-sig")
             st.download_button(
                 label="📄 Scarica Storico Filtrato (CSV)",
                 data=csv_bytes,
