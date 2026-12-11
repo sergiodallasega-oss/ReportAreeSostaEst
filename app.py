@@ -348,7 +348,7 @@ else:
 # TAB 1: COMPILAZIONE REPORT GIORNALIERO E CALCOLO KM
 # ---------------------------------------------------------------------------
 with tab_report:
-    col_sx, col_dx = st.columns([1.2, 1])
+    col_sx, col_dx = st.columns([1.25, 1])
 
     with col_sx:
         st.subheader("1. Dati dell'uscita")
@@ -364,40 +364,54 @@ with tab_report:
 
         rientro_sede = st.checkbox("Includi rientro in sede nel calcolo dei Km giornalieri", value=True)
 
-        st.subheader("2. Seleziona le aree di sosta visitate (in ordine di percorso)")
-        aree_scelte_labels = st.multiselect(
-            "Aree di sosta (l'ordine di selezione determina l'itinerario)",
-            options=df_aree["Label_Area"].tolist(),
-            placeholder="Cerca per comune, nome area o ID..."
-        )
+        st.subheader("2. Selezione Aree e Lavorazioni (raggruppate per Comune)")
+        st.caption("Apri il Comune interessato, seleziona le aree visitate e indica le lavorazioni svolte.")
 
-        lavorazioni_per_area = {}
-        note_per_area = {}
+        # Raggruppiamo le aree per Comune mantenendo ordine alfabetico dei Comuni
+        comuni_ordinati = sorted(df_aree["Comune"].dropna().astype(str).unique().tolist())
 
-        if aree_scelte_labels:
-            st.subheader("3. Lavorazioni svolte per ciascuna area")
-            for idx, label in enumerate(aree_scelte_labels, start=1):
-                row_area = df_aree[df_aree["Label_Area"] == label].iloc[0]
-                with st.expander(f"Tappa {idx}: {label}", expanded=True):
-                    lavs = st.multiselect(
-                        "Lavorazioni eseguite",
-                        options=LAVORAZIONI_DISPONIBILI,
-                        key=f"lav_{row_area['ID']}_{idx}",
+        aree_selezionate_records = []
+        lavorazioni_per_id = {}
+        note_per_id = {}
+
+        for comune in comuni_ordinati:
+            df_comune = df_aree[df_aree["Comune"].astype(str) == comune]
+            # Contiamo quante aree di questo comune risultano selezionate nello session_state
+            count_sel = sum(
+                1 for _, r in df_comune.iterrows()
+                if st.session_state.get(f"sel_{zona_selezionata}_{r['ID']}", False)
+            )
+            badge = f" — ✅ {count_sel} selezionate" if count_sel > 0 else ""
+
+            with st.expander(f"📍 {comune} ({len(df_comune)} aree){badge}", expanded=(count_sel > 0)):
+                for _, row_area in df_comune.iterrows():
+                    area_id = row_area["ID"]
+                    chk_key = f"sel_{zona_selezionata}_{area_id}"
+                    selezionata = st.checkbox(
+                        f"[{area_id}] {row_area['Nome']}",
+                        key=chk_key,
                     )
-                    nota = st.text_input(
-                        "Note / segnalazioni (opzionale)",
-                        key=f"nota_{row_area['ID']}_{idx}",
-                        placeholder="Es. Cestino danneggiato, erba alta..."
-                    )
-                    lavorazioni_per_area[label] = lavs
-                    note_per_area[label] = nota
+                    if selezionata:
+                        lavs = st.multiselect(
+                            "Lavorazioni eseguite",
+                            options=LAVORAZIONI_DISPONIBILI,
+                            key=f"lav_{zona_selezionata}_{area_id}",
+                        )
+                        nota = st.text_input(
+                            "Note / segnalazioni (opzionale)",
+                            key=f"nota_{zona_selezionata}_{area_id}",
+                            placeholder="Es. Cestino danneggiato, erba alta..."
+                        )
+                        aree_selezionate_records.append(row_area)
+                        lavorazioni_per_id[area_id] = lavs
+                        note_per_id[area_id] = nota
+                        st.markdown("---")
 
     with col_dx:
         st.subheader("🗺️ Calcolo Percorso e Chilometri")
-        if not aree_scelte_labels:
-            st.info("Seleziona almeno un'area di sosta a sinistra per calcolare l'itinerario e i chilometri percorsi dalla sede.")
+        if not aree_selezionate_records:
+            st.info("Seleziona almeno un'area di sosta nei Comuni a sinistra per calcolare l'itinerario e i chilometri percorsi dalla sede.")
         else:
-            # Se l'utente non ha modificato la sede rispetto al profilo, usa anche le eventuali Latitudine_Sede/Longitudine_Sede
             if sede_partenza.strip() == sede_utente:
                 lat_sede, lon_sede, src_sede = resolve_location(
                     sede_partenza, lat_sede_cfg, lon_sede_cfg, sede_partenza
@@ -416,8 +430,7 @@ with tab_report:
                 "Fonte_Coord": src_sede,
             }]
 
-            for idx, label in enumerate(aree_scelte_labels, start=1):
-                row_area = df_aree[df_aree["Label_Area"] == label].iloc[0]
+            for idx, row_area in enumerate(aree_selezionate_records, start=1):
                 query_geo = f"{row_area['Nome']}, {row_area['Comune']}"
                 lat_a, lon_a, src_a = resolve_location(
                     query_geo,
@@ -449,7 +462,7 @@ with tab_report:
 
             m1, m2 = st.columns(2)
             m1.metric("Chilometri Totali Stimati", f"{km_totali:.2f} km")
-            m2.metric("Aree Visitate", f"{len(aree_scelte_labels)}")
+            m2.metric("Aree Visitate", f"{len(aree_selezionate_records)}")
             st.caption(f"Metodo di calcolo: **{metodo_calcolo}**")
 
             fmap = folium.Map(location=[lat_sede, lon_sede], zoom_start=11)
@@ -460,7 +473,7 @@ with tab_report:
                 icon=folium.Icon(color="red", icon="home", prefix="fa"),
             ).add_to(fmap)
 
-            for idx, t in enumerate(tappe_dettaglio[1:], start=1):
+            for t in tappe_dettaglio[1:]:
                 if "Rientro" in t["Tappa"]:
                     continue
                 folium.Marker(
@@ -480,7 +493,11 @@ with tab_report:
 
             st.divider()
             if st.button("💾 Salva Report Giornaliero", type="primary", use_container_width=True):
-                aree_senza_lav = [k for k, v in lavorazioni_per_area.items() if not v]
+                aree_senza_lav = [
+                    f"[{r['ID']}] {r['Comune']} — {r['Nome']}"
+                    for r in aree_selezionate_records
+                    if not lavorazioni_per_id.get(r["ID"])
+                ]
                 if aree_senza_lav:
                     st.warning(f"Seleziona almeno una lavorazione per: {', '.join(aree_senza_lav)}")
                 else:
@@ -489,19 +506,19 @@ with tab_report:
                     timestamp_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     nuove_righe = []
 
-                    for idx, label in enumerate(aree_scelte_labels, start=1):
-                        row_area = df_aree[df_aree["Label_Area"] == label].iloc[0]
+                    for idx, row_area in enumerate(aree_selezionate_records, start=1):
+                        area_id = row_area["ID"]
                         nuove_righe.append({
                             "ID_Report": f"REP-{data_report.strftime('%Y%m%d')}-{nuovo_id_base:03d}",
                             "Data": data_report.isoformat(),
                             "Utente": utente_nome,
                             "Squadra": squadra,
                             "Sede_Partenza": sede_partenza,
-                            "ID_Area": row_area["ID"],
+                            "ID_Area": area_id,
                             "Comune": row_area["Comune"],
                             "Nome_Area": row_area["Nome"],
-                            "Lavorazioni": ", ".join(lavorazioni_per_area[label]),
-                            "Note": note_per_area[label],
+                            "Lavorazioni": ", ".join(lavorazioni_per_id[area_id]),
+                            "Note": note_per_id[area_id],
                             "Ordine_Visita": idx,
                             "Km_Giornalieri_Totali": km_totali,
                             "Rientro_In_Sede": "Sì" if rientro_sede else "No",
@@ -511,6 +528,15 @@ with tab_report:
                     df_rep_aggiornato = pd.concat([df_rep, pd.DataFrame(nuove_righe)], ignore_index=True)
                     sheets["report_giornalieri"] = df_rep_aggiornato
                     save_all_sheets(sheets)
+
+                    # Reset delle selezioni dopo il salvataggio
+                    for r in aree_selezionate_records:
+                        aid = r["ID"]
+                        for prefix in ("sel", "lav", "nota"):
+                            k = f"{prefix}_{zona_selezionata}_{aid}"
+                            if k in st.session_state:
+                                del st.session_state[k]
+
                     st.success(f"Report salvato con successo! Totale percorso registrato: {km_totali:.2f} km.")
                     st.rerun()
 
