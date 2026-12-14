@@ -7,10 +7,10 @@ from datetime import date, datetime
 from io import BytesIO
 
 import folium
-import gspread
-from google.oauth2.service_account import Credentials
 from geopy.extra.rate_limiter import RateLimiter
 from geopy.geocoders import Nominatim
+from google.oauth2.service_account import Credentials
+import gspread
 import pandas as pd
 import requests
 import streamlit as st
@@ -125,19 +125,28 @@ COMUNI_COORDS_FALLBACK = {
 
 
 # ---------------------------------------------------------------------------
-# CONNESSIONE GOOGLE SHEETS (LETTURA E SCRITTURA)
+# CONNESSIONE GOOGLE SHEETS (LETTURA) + APPS SCRIPT (SCRITTURA TAB 'report')
 # ---------------------------------------------------------------------------
+def _normalize_private_key(raw_key: str) -> str:
+    if not raw_key:
+        return ""
+    key = str(raw_key).strip()
+    if "\\n" in key and "\n" not in key:
+        key = key.replace("\\n", "\n")
+    return key
+
+
 @st.cache_resource
 def get_gspread_client() -> gspread.Client:
-    creds = Credentials.from_service_account_info(
-        dict(st.secrets["gcp_service_account"]),
-        scopes=SCOPES,
-    )
+    sa_cfg = dict(st.secrets["gcp_service_account"])
+    if "private_key" in sa_cfg:
+        sa_cfg["private_key"] = _normalize_private_key(sa_cfg["private_key"])
+    creds = Credentials.from_service_account_info(sa_cfg, scopes=SCOPES)
     return gspread.authorize(creds)
 
 
 def get_spreadsheet_id() -> str:
-    return st.secrets["sheet"]["spreadsheet_id"]
+    return str(st.secrets["sheet"]["spreadsheet_id"]).strip()
 
 
 @st.cache_data(ttl=120)
@@ -174,34 +183,46 @@ def load_all_sheets() -> dict[str, pd.DataFrame]:
 
 
 def append_report_rows_to_sheet(nuove_righe: list[dict]) -> None:
-    """Accoda le nuove righe al tab 'report' del Google Sheet senza sovrascrivere i dati esistenti."""
-    gc = get_gspread_client()
-    sh = gc.open_by_key(get_spreadsheet_id())
+    """Scrive le nuove righe nel tab 'report' tramite Google Apps Script Web App."""
+    cfg = st.secrets.get("apps_script", {})
+    webhook_url = str(cfg.get("webhook_url", "")).strip()
+    token = str(cfg.get("token", "")).strip()
 
-    try:
-        ws = sh.worksheet(REPORT_SHEET_NAME)
-    except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(
-            title=REPORT_SHEET_NAME, rows=2000, cols=len(REPORT_COLUMNS)
+    if not webhook_url:
+        raise RuntimeError(
+            "Manca 'apps_script.webhook_url' in st.secrets. "
+            "Aggiungi la sezione [apps_script] nei Secrets di Streamlit."
         )
-        ws.append_row(REPORT_COLUMNS, value_input_option="USER_ENTERED")
 
-    existing_values = ws.get_all_values()
-    if not existing_values:
-        ws.append_row(REPORT_COLUMNS, value_input_option="USER_ENTERED")
-        headers = REPORT_COLUMNS
-    else:
-        headers = existing_values[0]
-
-    rows_to_append = [
+    rows_payload = [
         [
             str(riga.get(col, "")) if riga.get(col) is not None else ""
-            for col in headers
+            for col in REPORT_COLUMNS
         ]
         for riga in nuove_righe
     ]
 
-    ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+    payload = {
+        "token": token,
+        "headers": REPORT_COLUMNS,
+        "rows": rows_payload,
+    }
+
+    resp = requests.post(
+        webhook_url, json=payload, timeout=20, allow_redirects=True
+    )
+    resp.raise_for_status()
+
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Risposta non JSON da Apps Script (verifica che la Web App sia pubblicata su 'Chiunque'): {resp.text[:250]}"
+        ) from exc
+
+    if not data.get("ok"):
+        raise RuntimeError(f"Errore Apps Script: {data.get('error', 'sconosciuto')}")
+
     load_all_sheets.clear()
 
 
@@ -517,4 +538,144 @@ df_utenti = sheets[sheet_utenti_name]
 col_u_nome = find_col(
     df_utenti, ["Utente", "utente", "Username", "User"], df_utenti.columns[0]
 )
-col_u_pwd = find_
+col_u_pwd = find_col(
+    df_utenti,
+    ["Password_hash", "password_hash", "Password", "PIN", "Pin"],
+    df_utenti.columns[1] if len(df_utenti.columns) > 1 else df_utenti.columns[0],
+)
+col_u_sq = find_col(
+    df_utenti,
+    ["Squadra", "squadra", "Zona"],
+    df_utenti.columns[2] if len(df_utenti.columns) > 2 else col_u_nome,
+)
+col_u_ruolo = find_col(
+    df_utenti,
+    ["Ruolo", "ruolo", "Role"],
+    df_utenti.columns[3] if len(df_utenti.columns) > 3 else col_u_nome,
+)
+col_u_sede = find_col(df_utenti, ["Sede", "sede", "Indirizzo"])
+col_u_lat = find_col(df_utenti, ["Latitudine_Sede", "Lat_Sede", "Latitudine"])
+col_u_lon = find_col(df_utenti, ["Longitudine_Sede", "Lon_Sede", "Longitudine"])
+
+if not st.session_state.authenticated:
+    st.title("🌲🏔️ Gestione Aree di Sosta — Trentino Est")
+    st.subheader("🔐 Accesso Operatori e Amministrazione")
+
+    col1, col2 = st.columns([1, 1])
+    with col1:
+        with st.form("login_form"):
+            username = st.selectbox(
+                "👤 Seleziona Utente", options=df_utenti[col_u_nome].dropna().tolist()
+            )
+            password = st.text_input(
+                "🔑 Password / PIN",
+                type="password",
+                placeholder="Inserisci PIN o password",
+            )
+            submit_login = st.form_submit_button("🚀 Accedi", use_container_width=True)
+
+            if submit_login:
+                user_row = df_utenti[df_utenti[col_u_nome] == username].iloc[0]
+                if verify_password(password, user_row[col_u_pwd]):
+                    st.session_state.authenticated = True
+                    st.session_state.user_info = user_row.to_dict()
+                    st.session_state.flash_success_msg = ""
+                    st.rerun()
+                else:
+                    st.error("❌ Password o PIN non valido. Riprova.")
+    with col2:
+        st.info(
+            "**📌 Guida rapida:**\n"
+            "- 👤 Seleziona il tuo account (`squadra_c1`, `squadra_c2`, `squadra_c3` o `Admin`).\n"
+            "- 🗺️ Ogni squadra visualizza le aree di sosta della propria zona.\n"
+            "- 📝 Compila le lavorazioni dal menu a tendina ed invia il report nel tab `report`."
+        )
+    st.stop()
+
+# ---------------------------------------------------------------------------
+# UTENTE AUTENTICATO
+# ---------------------------------------------------------------------------
+user = st.session_state.user_info
+utente_nome = str(user.get(col_u_nome, "Utente"))
+squadra = str(user.get(col_u_sq, "")).strip().upper()
+ruolo = str(user.get(col_u_ruolo, "")).strip().lower()
+is_admin = ruolo == "admin" or squadra == "EST" or "admin" in utente_nome.lower()
+
+raw_sede = user.get(col_u_sede) if col_u_sede else None
+sede_utente = (
+    str(raw_sede).strip()
+    if pd.notna(raw_sede) and str(raw_sede).strip()
+    else "Borgo Valsugana (TN)"
+)
+lat_sede_cfg = user.get(col_u_lat) if col_u_lat else None
+lon_sede_cfg = user.get(col_u_lon) if col_u_lon else None
+
+with st.sidebar:
+    st.markdown(f"### 👤 {utente_nome}")
+    st.markdown(f"- 🛡️ Squadra: **{squadra}**")
+    st.markdown(f"- 🏷️ Ruolo: **{ruolo}**")
+    if is_admin:
+        st.markdown(f"- 📍 Sede: **{sede_utente}**")
+    st.divider()
+
+    if st.button("🔄 Aggiorna dati da Google Sheet", use_container_width=True):
+        load_all_sheets.clear()
+        st.rerun()
+
+    excel_bytes = export_excel_bytes(sheets)
+    st.download_button(
+        label="📥 Scarica Backup Excel (.xlsx)",
+        data=excel_bytes,
+        file_name=f"aree_sosta_trentino_est_{date.today().isoformat()}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+
+    if st.button("🚪 Esci (Logout)", use_container_width=True):
+        st.session_state.authenticated = False
+        st.session_state.user_info = {}
+        st.session_state.flash_success_msg = ""
+        st.rerun()
+
+st.title("📋🌲 Report Giornaliero Manutenzione Aree di Sosta")
+
+zone_sheets_all = [s for s in sheets.keys() if s.lower().startswith("areesosta")]
+if not zone_sheets_all:
+    zone_sheets_all = [
+        s for s in sheets.keys() if s not in (sheet_utenti_name, REPORT_SHEET_NAME)
+    ]
+
+if is_admin:
+    zona_selezionata = st.selectbox(
+        "🗺️ Seleziona Zona da visualizzare / rendicontare", zone_sheets_all
+    )
+else:
+    zona_selezionata = get_zone_sheet_name(squadra, zone_sheets_all)
+    st.caption(f"📍 Zona assegnata: **{zona_selezionata}** · 👷 Squadra **{squadra}**")
+
+df_aree = sheets[zona_selezionata].copy()
+col_a_id = find_col(df_aree, ["ID", "Id", "Codice"], df_aree.columns[0])
+col_a_com = find_col(
+    df_aree,
+    ["Comune", "COMUNE"],
+    df_aree.columns[1] if len(df_aree.columns) > 1 else df_aree.columns[0],
+)
+col_a_nom = find_col(
+    df_aree,
+    ["Nome", "Area", "Denominazione"],
+    df_aree.columns[2] if len(df_aree.columns) > 2 else df_aree.columns[0],
+)
+col_a_lat = find_col(df_aree, ["Latitudine", "Lat", "LAT"])
+col_a_lon = find_col(df_aree, ["Longitudine", "Lon", "Lng", "LON"])
+
+df_aree[col_a_com] = (
+    df_aree[col_a_com].fillna("NON SPECIFICATO").astype(str).str.strip()
+)
+df_aree[col_a_nom] = df_aree[col_a_nom].fillna("").astype(str).str.strip()
+
+if is_admin:
+    tab_report, tab_storico, tab_admin = st.tabs(
+        [
+            "📝 Nuovo Report Giornaliero",
+            "📊 Storico Report & Km",
+            "⚙️ Gestione Sedi & Coordinate
