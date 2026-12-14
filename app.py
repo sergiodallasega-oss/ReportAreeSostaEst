@@ -678,4 +678,6 @@ if is_admin:
         [
             "📝 Nuovo Report Giornaliero",
             "📊 Storico Report & Km",
-            "⚙️ Gestione Sedi & Coordinate
+            "⚙️ Gestione Sedi & Coordinate",
+        ]
+    )
