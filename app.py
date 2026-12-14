@@ -9,8 +9,6 @@ from io import BytesIO
 import folium
 from geopy.extra.rate_limiter import RateLimiter
 from geopy.geocoders import Nominatim
-from google.oauth2.service_account import Credentials
-import gspread
 import pandas as pd
 import requests
 import streamlit as st
@@ -28,11 +26,6 @@ st.set_page_config(
 GEO_CACHE_FILE = os.path.join("data", "geocache.json")
 ASSETS_DIR = "assets"
 REPORT_SHEET_NAME = "report"
-
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
-]
 
 REPORT_COLUMNS = [
     "ID_Report",
@@ -125,40 +118,49 @@ COMUNI_COORDS_FALLBACK = {
 
 
 # ---------------------------------------------------------------------------
-# CONNESSIONE GOOGLE SHEETS (LETTURA) + APPS SCRIPT (SCRITTURA TAB 'report')
+# CONNESSIONE ESCLUSIVA TRAMITE GOOGLE APPS SCRIPT (LETTURA E SCRITTURA)
 # ---------------------------------------------------------------------------
-def _normalize_private_key(raw_key: str) -> str:
-    if not raw_key:
-        return ""
-    key = str(raw_key).strip()
-    if "\\n" in key and "\n" not in key:
-        key = key.replace("\\n", "\n")
-    return key
+def _get_apps_script_config() -> tuple[str, str]:
+    cfg = st.secrets.get("apps_script", {})
+    webhook_url = str(cfg.get("webhook_url", "")).strip()
+    token = str(cfg.get("token", "")).strip()
+    if not webhook_url:
+        raise RuntimeError(
+            "Manca 'apps_script.webhook_url' in st.secrets. "
+            "Aggiungi la sezione [apps_script] nei Secrets di Streamlit."
+        )
+    return webhook_url, token
 
 
-@st.cache_resource
-def get_gspread_client() -> gspread.Client:
-    sa_cfg = dict(st.secrets["gcp_service_account"])
-    if "private_key" in sa_cfg:
-        sa_cfg["private_key"] = _normalize_private_key(sa_cfg["private_key"])
-    creds = Credentials.from_service_account_info(sa_cfg, scopes=SCOPES)
-    return gspread.authorize(creds)
-
-
-def get_spreadsheet_id() -> str:
-    return str(st.secrets["sheet"]["spreadsheet_id"]).strip()
+def _parse_json_response(resp: requests.Response) -> dict:
+    resp.raise_for_status()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Risposta non JSON da Apps Script (verifica permessi Web App 'Chiunque'): {resp.text[:250]}"
+        ) from exc
+    if not data.get("ok"):
+        raise RuntimeError(f"Errore Apps Script: {data.get('error', 'sconosciuto')}")
+    return data
 
 
 @st.cache_data(ttl=120)
 def load_all_sheets() -> dict[str, pd.DataFrame]:
-    gc = get_gspread_client()
-    sh = gc.open_by_key(get_spreadsheet_id())
-    sheets: dict[str, pd.DataFrame] = {}
+    webhook_url, token = _get_apps_script_config()
+    resp = requests.get(
+        webhook_url,
+        params={"token": token},
+        timeout=25,
+        allow_redirects=True,
+    )
+    data = _parse_json_response(resp)
+    raw_sheets = data.get("sheets", {})
 
-    for ws in sh.worksheets():
-        values = ws.get_all_values()
-        if not values:
-            sheets[ws.title] = pd.DataFrame()
+    sheets: dict[str, pd.DataFrame] = {}
+    for sheet_name, values in raw_sheets.items():
+        if not values or not isinstance(values, list):
+            sheets[sheet_name] = pd.DataFrame()
             continue
         headers = values[0]
         rows = values[1:]
@@ -174,7 +176,7 @@ def load_all_sheets() -> dict[str, pd.DataFrame]:
         ]:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="ignore")
-        sheets[ws.title] = df
+        sheets[sheet_name] = df
 
     if REPORT_SHEET_NAME not in sheets:
         sheets[REPORT_SHEET_NAME] = pd.DataFrame(columns=REPORT_COLUMNS)
@@ -184,15 +186,7 @@ def load_all_sheets() -> dict[str, pd.DataFrame]:
 
 def append_report_rows_to_sheet(nuove_righe: list[dict]) -> None:
     """Scrive le nuove righe nel tab 'report' tramite Google Apps Script Web App."""
-    cfg = st.secrets.get("apps_script", {})
-    webhook_url = str(cfg.get("webhook_url", "")).strip()
-    token = str(cfg.get("token", "")).strip()
-
-    if not webhook_url:
-        raise RuntimeError(
-            "Manca 'apps_script.webhook_url' in st.secrets. "
-            "Aggiungi la sezione [apps_script] nei Secrets di Streamlit."
-        )
+    webhook_url, token = _get_apps_script_config()
 
     rows_payload = [
         [
@@ -203,46 +197,36 @@ def append_report_rows_to_sheet(nuove_righe: list[dict]) -> None:
     ]
 
     payload = {
+        "action": "append_report",
         "token": token,
         "headers": REPORT_COLUMNS,
         "rows": rows_payload,
     }
 
     resp = requests.post(
-        webhook_url, json=payload, timeout=20, allow_redirects=True
+        webhook_url, json=payload, timeout=25, allow_redirects=True
     )
-    resp.raise_for_status()
-
-    try:
-        data = resp.json()
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Risposta non JSON da Apps Script (verifica che la Web App sia pubblicata su 'Chiunque'): {resp.text[:250]}"
-        ) from exc
-
-    if not data.get("ok"):
-        raise RuntimeError(f"Errore Apps Script: {data.get('error', 'sconosciuto')}")
-
+    _parse_json_response(resp)
     load_all_sheets.clear()
 
 
 def overwrite_worksheet_df(sheet_name: str, df: pd.DataFrame) -> None:
-    """Aggiorna un tab di configurazione (es. 'utenti' o una zona) su Google Sheets."""
-    gc = get_gspread_client()
-    sh = gc.open_by_key(get_spreadsheet_id())
-    try:
-        ws = sh.worksheet(sheet_name)
-    except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(
-            title=sheet_name,
-            rows=max(100, len(df) + 10),
-            cols=max(10, len(df.columns)),
-        )
-
+    """Aggiorna un tab di configurazione su Google Sheets tramite Apps Script."""
+    webhook_url, token = _get_apps_script_config()
     df_clean = df.fillna("")
-    payload = [df_clean.columns.tolist()] + df_clean.astype(str).values.tolist()
-    ws.clear()
-    ws.update(range_name="A1", values=payload, value_input_option="USER_ENTERED")
+    payload_rows = [df_clean.columns.tolist()] + df_clean.astype(str).values.tolist()
+
+    payload = {
+        "action": "overwrite_sheet",
+        "token": token,
+        "sheet_name": sheet_name,
+        "rows": payload_rows,
+    }
+
+    resp = requests.post(
+        webhook_url, json=payload, timeout=25, allow_redirects=True
+    )
+    _parse_json_response(resp)
     load_all_sheets.clear()
 
 
@@ -681,3 +665,420 @@ if is_admin:
             "⚙️ Gestione Sedi & Coordinate",
         ]
     )
+else:
+    tab_report, tab_storico = st.tabs(
+        [
+            "📝 Nuovo Report Giornaliero",
+            "📊 Storico Report Giornalieri",
+        ]
+    )
+    tab_admin = None
+
+# ---------------------------------------------------------------------------
+# TAB 1: NUOVO REPORT GIORNALIERO
+# ---------------------------------------------------------------------------
+with tab_report:
+    if st.session_state.flash_success_msg:
+        st.success(st.session_state.flash_success_msg)
+        st.session_state.flash_success_msg = ""
+
+    reset_id = st.session_state.form_reset_counter
+
+    if is_admin:
+        col_sx, col_dx = st.columns([1.2, 1])
+    else:
+        col_sx = st.container()
+        col_dx = None
+
+    aree_selezionate_dati = []
+
+    with col_sx:
+        st.subheader("📅 1. Data e Dettagli Giornata")
+        if is_admin:
+            c1, c2 = st.columns(2)
+            with c1:
+                data_report = st.date_input(
+                    "🗓️ Data intervento",
+                    value=date.today(),
+                    key=f"data_report_{reset_id}",
+                )
+            with c2:
+                sede_partenza = st.text_input(
+                    "📍 Sede di partenza (indirizzo o lat, lon)",
+                    value=sede_utente,
+                    key=f"sede_partenza_{reset_id}",
+                )
+            rientro_sede = st.checkbox(
+                "🔄 Includi rientro in sede nel calcolo dei Km",
+                value=True,
+                key=f"rientro_{reset_id}",
+            )
+        else:
+            data_report = st.date_input(
+                "🗓️ Data intervento",
+                value=date.today(),
+                key=f"data_report_{reset_id}",
+            )
+            sede_partenza = sede_utente
+            rientro_sede = True
+
+        st.divider()
+        st.subheader("🏡 2. Seleziona Aree per Comune e Inserisci Lavorazioni")
+        comuni_ordinati = sorted(df_aree[col_a_com].unique().tolist())
+
+        for comune in comuni_ordinati:
+            df_comune = df_aree[df_aree[col_a_com] == comune].sort_values(
+                by=col_a_nom
+            )
+            selezionate_in_comune = []
+
+            for _, row_a in df_comune.iterrows():
+                area_id = row_a[col_a_id]
+                chk_key = f"chk_{reset_id}_{zona_selezionata}_{area_id}"
+                if st.session_state.get(chk_key, False):
+                    selezionate_in_comune.append(row_a)
+
+            badge_count = (
+                f" · ✅ {len(selezionate_in_comune)} selezionate"
+                if selezionate_in_comune
+                else ""
+            )
+            with st.expander(
+                f"🏘️ **{comune}** ({len(df_comune)} aree){badge_count}",
+                expanded=bool(selezionate_in_comune),
+            ):
+                for _, row_a in df_comune.iterrows():
+                    area_id = row_a[col_a_id]
+                    nome_area = row_a[col_a_nom]
+                    chk_key = f"chk_{reset_id}_{zona_selezionata}_{area_id}"
+                    lav_key = f"lav_{reset_id}_{zona_selezionata}_{area_id}"
+                    nota_key = f"nota_{reset_id}_{zona_selezionata}_{area_id}"
+
+                    is_checked = st.checkbox(
+                        f"📍 **[{area_id}]** {nome_area}",
+                        key=chk_key,
+                    )
+
+                    if is_checked:
+                        col_i1, col_i2 = st.columns([1.4, 1])
+                        with col_i1:
+                            lav_scelte = st.multiselect(
+                                "🛠️ Lavorazioni svolte",
+                                options=LAVORAZIONI_DISPONIBILI,
+                                format_func=lambda x: LAVORAZIONI_META[x]["label"],
+                                key=lav_key,
+                            )
+                        with col_i2:
+                            nota_val = st.text_input(
+                                "📝 Note (opzionale)",
+                                key=nota_key,
+                                placeholder="Es. erba alta, panchina...",
+                            )
+
+                        if lav_scelte:
+                            icon_cols = st.columns(len(lav_scelte))
+                            for i_lav, l_code in enumerate(lav_scelte):
+                                m_info = LAVORAZIONI_META[l_code]
+                                with icon_cols[i_lav]:
+                                    if os.path.exists(m_info["icon"]):
+                                        st.image(m_info["icon"], width=28)
+                                    st.caption(m_info["label"])
+
+                        aree_selezionate_dati.append(
+                            {
+                                "row": row_a,
+                                "lavorazioni": lav_scelte,
+                                "note": nota_val,
+                            }
+                        )
+
+        st.divider()
+        if st.button(
+            "💾 Invia Report Giornaliero", type="primary", use_container_width=True
+        ):
+            if not aree_selezionate_dati:
+                st.warning(
+                    "⚠️ Seleziona almeno un'area di sosta prima di inviare il report."
+                )
+            else:
+                aree_senza_lav = [
+                    f"[{item['row'][col_a_id]}] {item['row'][col_a_com]} — {item['row'][col_a_nom]}"
+                    for item in aree_selezionate_dati
+                    if not item["lavorazioni"]
+                ]
+                if aree_senza_lav:
+                    st.warning(
+                        "⚠️ Seleziona almeno una lavorazione per: "
+                        + ", ".join(aree_senza_lav)
+                    )
+                else:
+                    selected_ids = [
+                        item["row"][col_a_id] for item in aree_selezionate_dati
+                    ]
+                    with st.spinner(
+                        "⏳ Invio al tab 'report' tramite Apps Script e calcolo percorso..."
+                    ):
+                        km_totali, _, _ = compute_trip_km_background(
+                            df_aree_source=df_aree,
+                            selected_area_ids=selected_ids,
+                            sede_partenza=sede_partenza,
+                            lat_sede_cfg=lat_sede_cfg,
+                            lon_sede_cfg=lon_sede_cfg,
+                            sede_profilo=sede_utente,
+                            rientro_sede=rientro_sede,
+                        )
+
+                        df_rep = sheets.get(REPORT_SHEET_NAME, pd.DataFrame())
+                        id_report = generate_next_report_id(df_rep, data_report)
+                        timestamp_now = datetime.now().strftime(
+                            "%Y-%m-%d %H:%M:%S"
+                        )
+
+                        nuove_righe = []
+                        for ordine, item in enumerate(
+                            aree_selezionate_dati, start=1
+                        ):
+                            r_a = item["row"]
+                            nuove_righe.append(
+                                {
+                                    "ID_Report": id_report,
+                                    "Data": data_report.isoformat(),
+                                    "Utente": utente_nome,
+                                    "Squadra": squadra,
+                                    "Sede_Partenza": sede_partenza,
+                                    "ID_Area": r_a[col_a_id],
+                                    "Comune": r_a[col_a_com],
+                                    "Nome_Area": r_a[col_a_nom],
+                                    "Lavorazioni": ", ".join(item["lavorazioni"]),
+                                    "Note": item["note"],
+                                    "Ordine_Visita": ordine,
+                                    "Km_Giornalieri_Totali": km_totali,
+                                    "Rientro_In_Sede": (
+                                        "Sì" if rientro_sede else "No"
+                                    ),
+                                    "Timestamp_Invio": timestamp_now,
+                                }
+                            )
+
+                        append_report_rows_to_sheet(nuove_righe)
+
+                    st.session_state.form_reset_counter += 1
+                    st.session_state.flash_success_msg = (
+                        f"✅ Inserimento completato nel tab '{REPORT_SHEET_NAME}'! "
+                        f"Salvate {len(nuove_righe)} aree per il giorno "
+                        f"{data_report.strftime('%d/%m/%Y')}."
+                    )
+                    st.rerun()
+
+    if is_admin and col_dx is not None:
+        with col_dx:
+            st.subheader("🗺️ Calcolo Percorso e Km (Solo Admin)")
+            if not aree_selezionate_dati:
+                st.info(
+                    "ℹ️ Seleziona una o più aree a sinistra per visualizzare percorso e chilometri."
+                )
+            else:
+                if sede_partenza.strip() == sede_utente.strip():
+                    lat_sede, lon_sede, src_sede = resolve_location(
+                        sede_partenza, lat_sede_cfg, lon_sede_cfg, sede_partenza
+                    )
+                else:
+                    lat_sede, lon_sede, src_sede = resolve_location(
+                        sede_partenza, None, None, sede_partenza
+                    )
+
+                waypoints = [(lat_sede, lon_sede)]
+                tappe_dettaglio = [
+                    {
+                        "Tappa": "🏠 Partenza (Sede)",
+                        "Luogo": sede_partenza,
+                        "Lat": lat_sede,
+                        "Lon": lon_sede,
+                        "Fonte": src_sede,
+                    }
+                ]
+
+                for idx_t, item in enumerate(aree_selezionate_dati, start=1):
+                    r_a = item["row"]
+                    com_v = str(r_a.get(col_a_com, ""))
+                    nom_v = str(r_a.get(col_a_nom, ""))
+                    q_geo = f"{nom_v}, {com_v}".strip(", ")
+                    lat_v = r_a.get(col_a_lat) if col_a_lat else None
+                    lon_v = r_a.get(col_a_lon) if col_a_lon else None
+                    lat_a, lon_a, src_a = resolve_location(
+                        q_geo, lat_v, lon_v, com_v
+                    )
+                    waypoints.append((lat_a, lon_a))
+                    tappe_dettaglio.append(
+                        {
+                            "Tappa": f"📍 Tappa {idx_t}",
+                            "Luogo": f"{com_v} — {nom_v}",
+                            "Lat": lat_a,
+                            "Lon": lon_a,
+                            "Fonte": src_a,
+                        }
+                    )
+
+                if rientro_sede and len(waypoints) > 1:
+                    waypoints.append((lat_sede, lon_sede))
+                    tappe_dettaglio.append(
+                        {
+                            "Tappa": "🔄 Rientro (Sede)",
+                            "Luogo": sede_partenza,
+                            "Lat": lat_sede,
+                            "Lon": lon_sede,
+                            "Fonte": src_sede,
+                        }
+                    )
+
+                km_tot, route_geom, metodo = calculate_route_km(waypoints)
+                m1, m2 = st.columns(2)
+                m1.metric("🛣️ Km Totali Stimati", f"{km_tot:.2f} km")
+                m2.metric("📌 Aree Selezionate", f"{len(aree_selezionate_dati)}")
+                st.caption(f"📡 Metodo: **{metodo}**")
+
+                fmap = folium.Map(location=[lat_sede, lon_sede], zoom_start=11)
+                folium.Marker(
+                    [lat_sede, lon_sede],
+                    popup=f"Sede: {sede_partenza}",
+                    tooltip="Sede di partenza",
+                    icon=folium.Icon(color="red", icon="home", prefix="fa"),
+                ).add_to(fmap)
+
+                for t in tappe_dettaglio[1:]:
+                    if "Rientro" in t["Tappa"]:
+                        continue
+                    folium.Marker(
+                        [t["Lat"], t["Lon"]],
+                        popup=f"{t['Tappa']}: {t['Luogo']}",
+                        tooltip=f"{t['Tappa']}: {t['Luogo']}",
+                        icon=folium.Icon(color="green", icon="tree", prefix="fa"),
+                    ).add_to(fmap)
+
+                if len(route_geom) >= 2:
+                    folium.PolyLine(
+                        route_geom, color="#1f77b4", weight=4, opacity=0.85
+                    ).add_to(fmap)
+
+                st_folium(fmap, height=340, use_container_width=True)
+
+                with st.expander("🧭 Dettaglio coordinate tappe"):
+                    st.dataframe(
+                        pd.DataFrame(tappe_dettaglio),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+# ---------------------------------------------------------------------------
+# TAB 2: STORICO REPORT
+# ---------------------------------------------------------------------------
+with tab_storico:
+    df_rep = sheets.get(REPORT_SHEET_NAME, pd.DataFrame()).copy()
+
+    if df_rep.empty:
+        st.info(f"📭 Nessun report registrato nel tab `{REPORT_SHEET_NAME}`.")
+    else:
+        if not is_admin:
+            df_view = df_rep[df_rep["Utente"].astype(str) == utente_nome].copy()
+        else:
+            df_view = df_rep.copy()
+
+        if df_view.empty:
+            st.info("📭 Non hai ancora inserito alcun report giornaliero.")
+        else:
+            df_view["Data_str"] = df_view["Data"].astype(str).str.slice(0, 10)
+            giornate_disp = sorted(
+                df_view["Data_str"].dropna().unique().tolist(), reverse=True
+            )
+            comuni_disp = ["Tutti i Comuni"] + sorted(
+                df_view["Comune"].dropna().astype(str).unique().tolist()
+            )
+
+            f1, f2 = st.columns(2)
+            with f1:
+                filtro_giornata = st.selectbox(
+                    "📅 Filtra per giornata",
+                    options=["Tutte le giornate"] + giornate_disp,
+                )
+            with f2:
+                filtro_comune = st.selectbox(
+                    "🏘️ Filtra per Comune", options=comuni_disp
+                )
+
+            df_filtrato = df_view.copy()
+            if filtro_giornata != "Tutte le giornate":
+                df_filtrato = df_filtrato[
+                    df_filtrato["Data_str"] == filtro_giornata
+                ]
+            if filtro_comune != "Tutti i Comuni":
+                df_filtrato = df_filtrato[df_filtrato["Comune"] == filtro_comune]
+
+            if is_admin:
+                df_uniche = df_filtrato.drop_duplicates(subset=["ID_Report"])
+                km_somma = (
+                    pd.to_numeric(
+                        df_uniche["Km_Giornalieri_Totali"], errors="coerce"
+                    )
+                    .fillna(0)
+                    .sum()
+                )
+                k1, k2, k3 = st.columns(3)
+                k1.metric("📄 Report Totali", len(df_uniche))
+                k2.metric("🌲 Interventi su Aree", len(df_filtrato))
+                k3.metric("🛣️ Km Totali Percorsi", f"{km_somma:.2f} km")
+
+            if "Lavorazioni" in df_filtrato.columns:
+                df_filtrato["Lavorazioni_Formattate"] = df_filtrato[
+                    "Lavorazioni"
+                ].apply(format_lavorazioni_con_emoji)
+
+            colonne_mostra = [
+                c
+                for c in [
+                    "ID_Report",
+                    "Data_str",
+                    "Squadra",
+                    "Utente",
+                    "Comune",
+                    "Nome_Area",
+                    "Lavorazioni_Formattate",
+                    "Note",
+                    "Km_Giornalieri_Totali",
+                ]
+                if c in df_filtrato.columns
+            ]
+            st.dataframe(
+                df_filtrato[colonne_mostra],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+# ---------------------------------------------------------------------------
+# TAB 3: GESTIONE SEDI & COORDINATE (SOLO ADMIN)
+# ---------------------------------------------------------------------------
+if is_admin and tab_admin is not None:
+    with tab_admin:
+        st.subheader("🏢 Configurazione Sedi Utenti (`utenti`)")
+        edited_utenti = st.data_editor(
+            df_utenti,
+            use_container_width=True,
+            num_rows="dynamic",
+            key="editor_utenti",
+        )
+        if st.button("💾 Salva modifiche tab Utenti su Google Sheet"):
+            overwrite_worksheet_df(sheet_utenti_name, edited_utenti)
+            st.success("✅ Tab Utenti aggiornato su Google Sheet.")
+            st.rerun()
+
+        st.divider()
+        st.subheader(f"📍 Coordinate Aree di Sosta (`{zona_selezionata}`)")
+        edited_aree = st.data_editor(
+            sheets[zona_selezionata],
+            use_container_width=True,
+            num_rows="dynamic",
+            key="editor_aree",
+        )
+        if st.button(f"💾 Salva modifiche `{zona_selezionata}` su Google Sheet"):
+            overwrite_worksheet_df(zona_selezionata, edited_aree)
+            st.success(f"✅ Tab `{zona_selezionata}` aggiornato su Google Sheet.")
+            st.rerun()
