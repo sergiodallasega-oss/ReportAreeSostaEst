@@ -135,17 +135,6 @@ def format_lavorazioni_con_emoji(lav_string: str) -> str:
     return ", ".join(formattate)
 
 
-def render_legenda_lavorazioni():
-    st.markdown("##### 🎨 Legenda Lavorazioni")
-    cols = st.columns(len(LAVORAZIONI_DISPONIBILI))
-    for idx, lav in enumerate(LAVORAZIONI_DISPONIBILI):
-        meta = LAVORAZIONI_META[lav]
-        with cols[idx]:
-            if os.path.exists(meta["icon"]):
-                st.image(meta["icon"], width=36)
-            st.caption(f"{meta['emoji']} **{lav}**")
-
-
 def generate_next_report_id(df_rep: pd.DataFrame, data_report: date) -> str:
     prefix = f"REP-{data_report.strftime('%Y%m%d')}-"
     max_num = len(df_rep) if df_rep is not None else 0
@@ -410,7 +399,7 @@ if not st.session_state.authenticated:
             "**📌 Guida rapida:**\n"
             "- 👤 Seleziona il tuo account (`squadra_c1`, `squadra_c2`, `squadra_c3` o `Admin`).\n"
             "- 🗺️ Ogni squadra visualizza le aree di sosta della propria zona.\n"
-            "- 📝 Compila le lavorazioni con le relative icone ed invia il report."
+            "- 📝 Compila le lavorazioni dal menu a tendina ed invia il report."
         )
     st.stop()
 
@@ -521,9 +510,6 @@ with tab_report:
             rientro_sede = True
 
         st.divider()
-        render_legenda_lavorazioni()
-        st.divider()
-
         st.subheader("🏡 2. Seleziona Aree per Comune e Inserisci Lavorazioni")
         comuni_ordinati = sorted(df_aree[col_a_com].unique().tolist())
 
@@ -543,6 +529,7 @@ with tab_report:
                     area_id = row_a[col_a_id]
                     nome_area = row_a[col_a_nom]
                     chk_key = f"chk_{reset_id}_{zona_selezionata}_{area_id}"
+                    lav_key = f"lav_{reset_id}_{zona_selezionata}_{area_id}"
                     nota_key = f"nota_{reset_id}_{zona_selezionata}_{area_id}"
 
                     is_checked = st.checkbox(
@@ -551,24 +538,29 @@ with tab_report:
                     )
 
                     if is_checked:
-                        st.caption("🛠️ Seleziona le lavorazioni (solo icone):")
-                        icon_pick_cols = st.columns(len(LAVORAZIONI_DISPONIBILI))
-                        lav_scelte = []
-                        for idx_l, l_code in enumerate(LAVORAZIONI_DISPONIBILI):
-                            m_info = LAVORAZIONI_META[l_code]
-                            btn_key = f"lav_icon_{reset_id}_{zona_selezionata}_{area_id}_{idx_l}"
-                            with icon_pick_cols[idx_l]:
-                                if os.path.exists(m_info["icon"]):
-                                    st.image(m_info["icon"], width=40)
-                                picked = st.checkbox(m_info["emoji"], key=btn_key)
-                                if picked:
-                                    lav_scelte.append(l_code)
+                        col_i1, col_i2 = st.columns([1.4, 1])
+                        with col_i1:
+                            lav_scelte = st.multiselect(
+                                "🛠️ Lavorazioni svolte",
+                                options=LAVORAZIONI_DISPONIBILI,
+                                format_func=lambda x: LAVORAZIONI_META[x]["label"],
+                                key=lav_key,
+                            )
+                        with col_i2:
+                            nota_val = st.text_input(
+                                "📝 Note (opzionale)",
+                                key=nota_key,
+                                placeholder="Es. erba alta, panchina...",
+                            )
 
-                        nota_val = st.text_input(
-                            "📝 Note (opzionale)",
-                            key=nota_key,
-                            placeholder="Es. erba alta, panchina...",
-                        )
+                        if lav_scelte:
+                            icon_cols = st.columns(len(lav_scelte))
+                            for i_lav, l_code in enumerate(lav_scelte):
+                                m_info = LAVORAZIONI_META[l_code]
+                                with icon_cols[i_lav]:
+                                    if os.path.exists(m_info["icon"]):
+                                        st.image(m_info["icon"], width=28)
+                                    st.caption(m_info["label"])
 
                         aree_selezionate_dati.append({
                             "row": row_a,
