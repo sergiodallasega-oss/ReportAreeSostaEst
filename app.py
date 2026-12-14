@@ -36,11 +36,11 @@ LAVORAZIONI_DISPONIBILI = [
 ]
 
 LAVORAZIONI_META = {
-    "taglio erba": {"emoji": "🌱", "label": "🌱 Taglio erba", "icon": os.path.join(ASSETS_DIR, "taglio_erba.jpg")},
-    "controllo-rifiuti": {"emoji": "♻️", "label": "♻️ Controllo-rifiuti", "icon": os.path.join(ASSETS_DIR, "controllo_rifiuti.jpg")},
-    "manutenzione arredi": {"emoji": "🪑", "label": "🪑 Manutenzione arredi", "icon": os.path.join(ASSETS_DIR, "manutenzione_arredi.jpg")},
-    "manutenzione staccionate": {"emoji": "🪵", "label": "🪵 Manutenzione staccionate", "icon": os.path.join(ASSETS_DIR, "manutenzione_staccionate.jpg")},
-    "spazzamento foglie": {"emoji": "🍂", "label": "🍂 Spazzamento foglie", "icon": os.path.join(ASSETS_DIR, "spazzamento_foglie.jpg")},
+    "taglio erba": {"emoji": "🌱", "label": "🌱 Taglio erba", "icon": os.path.join(ASSETS_DIR, "taglio_erba.svg")},
+    "controllo-rifiuti": {"emoji": "♻️", "label": "♻️ Controllo-rifiuti", "icon": os.path.join(ASSETS_DIR, "controllo_rifiuti.svg")},
+    "manutenzione arredi": {"emoji": "🪑", "label": "🪑 Manutenzione arredi", "icon": os.path.join(ASSETS_DIR, "manutenzione_arredi.svg")},
+    "manutenzione staccionate": {"emoji": "🪵", "label": "🪵 Manutenzione staccionate", "icon": os.path.join(ASSETS_DIR, "manutenzione_staccionate.svg")},
+    "spazzamento foglie": {"emoji": "🍂", "label": "🍂 Spazzamento foglie", "icon": os.path.join(ASSETS_DIR, "spazzamento_foglie.svg")},
 }
 
 COMUNI_COORDS_FALLBACK = {
@@ -134,6 +134,30 @@ def format_lavorazioni_con_emoji(lav_string: str) -> str:
             formattate.append(f"🛠️ {p}")
     return ", ".join(formattate)
 
+
+def render_legenda_lavorazioni():
+    st.markdown("##### 🎨 Legenda Lavorazioni")
+    cols = st.columns(len(LAVORAZIONI_DISPONIBILI))
+    for idx, lav in enumerate(LAVORAZIONI_DISPONIBILI):
+        meta = LAVORAZIONI_META[lav]
+        with cols[idx]:
+            if os.path.exists(meta["icon"]):
+                st.image(meta["icon"], width=36)
+            st.caption(f"{meta['emoji']} **{lav}**")
+
+
+def generate_next_report_id(df_rep: pd.DataFrame, data_report: date) -> str:
+    prefix = f"REP-{data_report.strftime('%Y%m%d')}-"
+    max_num = len(df_rep) if df_rep is not None else 0
+    if df_rep is not None and not df_rep.empty and "ID_Report" in df_rep.columns:
+        for val in df_rep["ID_Report"].dropna().astype(str):
+            if val.startswith(prefix):
+                tail = val[len(prefix):]
+                if tail.isdigit():
+                    max_num = max(max_num, int(tail))
+    return f"{prefix}{max_num + 1:03d}"
+
+
 def load_geocache() -> dict:
     if os.path.exists(GEO_CACHE_FILE):
         try:
@@ -186,7 +210,7 @@ def resolve_location(
 
     if query:
         try:
-            geolocator = Nominatim(user_agent="trentino_est_aree_sosta_app_v9", timeout=5)
+            geolocator = Nominatim(user_agent="trentino_est_aree_sosta_app_v10", timeout=5)
             geocode = RateLimiter(geolocator.geocode, min_delay_seconds=1.0)
             search_str = query if "italia" in query.lower() else f"{query}, Trentino-Alto Adige, Italia"
             loc = geocode(search_str)
@@ -497,6 +521,9 @@ with tab_report:
             rientro_sede = True
 
         st.divider()
+        render_legenda_lavorazioni()
+        st.divider()
+
         st.subheader("🏡 2. Seleziona Aree per Comune e Inserisci Lavorazioni")
         comuni_ordinati = sorted(df_aree[col_a_com].unique().tolist())
 
@@ -516,7 +543,6 @@ with tab_report:
                     area_id = row_a[col_a_id]
                     nome_area = row_a[col_a_nom]
                     chk_key = f"chk_{reset_id}_{zona_selezionata}_{area_id}"
-                    lav_key = f"lav_{reset_id}_{zona_selezionata}_{area_id}"
                     nota_key = f"nota_{reset_id}_{zona_selezionata}_{area_id}"
 
                     is_checked = st.checkbox(
@@ -525,29 +551,24 @@ with tab_report:
                     )
 
                     if is_checked:
-                        col_i1, col_i2 = st.columns([1.4, 1])
-                        with col_i1:
-                            lav_scelte = st.multiselect(
-                                "🛠️ Lavorazioni svolte",
-                                options=LAVORAZIONI_DISPONIBILI,
-                                format_func=lambda x: LAVORAZIONI_META[x]["label"],
-                                key=lav_key,
-                            )
-                        with col_i2:
-                            nota_val = st.text_input(
-                                "📝 Note (opzionale)",
-                                key=nota_key,
-                                placeholder="Es. erba alta, panchina...",
-                            )
+                        st.caption("🛠️ Seleziona le lavorazioni (solo icone):")
+                        icon_pick_cols = st.columns(len(LAVORAZIONI_DISPONIBILI))
+                        lav_scelte = []
+                        for idx_l, l_code in enumerate(LAVORAZIONI_DISPONIBILI):
+                            m_info = LAVORAZIONI_META[l_code]
+                            btn_key = f"lav_icon_{reset_id}_{zona_selezionata}_{area_id}_{idx_l}"
+                            with icon_pick_cols[idx_l]:
+                                if os.path.exists(m_info["icon"]):
+                                    st.image(m_info["icon"], width=40)
+                                picked = st.checkbox(m_info["emoji"], key=btn_key)
+                                if picked:
+                                    lav_scelte.append(l_code)
 
-                        if lav_scelte:
-                            icon_cols = st.columns(len(lav_scelte))
-                            for i_lav, l_code in enumerate(lav_scelte):
-                                m_info = LAVORAZIONI_META[l_code]
-                                with icon_cols[i_lav]:
-                                    if os.path.exists(m_info["icon"]):
-                                        st.image(m_info["icon"], width=28)
-                                    st.caption(m_info["label"])
+                        nota_val = st.text_input(
+                            "📝 Note (opzionale)",
+                            key=nota_key,
+                            placeholder="Es. erba alta, panchina...",
+                        )
 
                         aree_selezionate_dati.append({
                             "row": row_a,
@@ -581,8 +602,7 @@ with tab_report:
                         )
 
                         df_rep = sheets.get("report_giornalieri", pd.DataFrame())
-                        nuovo_id_base = len(df_rep) + 1
-                        id_report = f"REP-{data_report.strftime('%Y%m%d')}-{nuovo_id_base:03d}"
+                        id_report = generate_next_report_id(df_rep, data_report)
                         timestamp_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
                         nuove_righe = []
@@ -870,7 +890,7 @@ with tab_storico:
                             rientro_target = str(existing_day.iloc[0].get("Rientro_In_Sede", "Sì")).strip().lower() in ("sì", "si", "true", "1")
                             next_ord = int(existing_day["Ordine_Visita"].max()) + 1
                         else:
-                            rep_id_target = f"REP-{giornata_edit.replace('-', '')}-{len(df_new_rep) + 1:03d}"
+                            rep_id_target = generate_next_report_id(df_new_rep, datetime.strptime(giornata_edit, "%Y-%m-%d").date())
                             sede_target = sede_utente
                             rientro_target = True
                             next_ord = 1
