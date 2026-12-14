@@ -134,18 +134,6 @@ def format_lavorazioni_con_emoji(lav_string: str) -> str:
             formattate.append(f"🛠️ {p}")
     return ", ".join(formattate)
 
-
-def render_legenda_lavorazioni():
-    st.markdown("##### 🎨 Legenda Lavorazioni")
-    cols = st.columns(len(LAVORAZIONI_DISPONIBILI))
-    for idx, lav in enumerate(LAVORAZIONI_DISPONIBILI):
-        meta = LAVORAZIONI_META[lav]
-        with cols[idx]:
-            if os.path.exists(meta["icon"]):
-                st.image(meta["icon"], width=36)
-            st.caption(f"{meta['emoji']} **{lav}**")
-
-
 def load_geocache() -> dict:
     if os.path.exists(GEO_CACHE_FILE):
         try:
@@ -509,9 +497,6 @@ with tab_report:
             rientro_sede = True
 
         st.divider()
-        render_legenda_lavorazioni()
-        st.divider()
-
         st.subheader("🏡 2. Seleziona Aree per Comune e Inserisci Lavorazioni")
         comuni_ordinati = sorted(df_aree[col_a_com].unique().tolist())
 
