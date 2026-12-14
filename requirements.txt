@@ -5,5 +5,3 @@ requests
 geopy
 folium
 streamlit-folium
-gspread
-google-auth
